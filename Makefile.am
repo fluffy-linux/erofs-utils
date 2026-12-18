@@ -8,5 +8,5 @@ SUBDIRS += fuse
 endif
 SUBDIRS += mount contrib
 
-TESTS = tests/umask.sh
+TESTS = tests/umask.sh tests/memo.sh
 EXTRA_DIST = $(TESTS)
