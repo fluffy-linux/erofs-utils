@@ -7,6 +7,10 @@
 #include <stdlib.h>
 #include "compressor.h"
 #include "erofs/atomic.h"
+#include "erofs/list.h"
+#include "erofs/lock.h"
+#include "liberofs_sha256.h"
+#include "liberofs_xxhash.h"
 
 struct erofs_libzstd_context {
 	ZSTD_CCtx *cctx;
@@ -31,6 +35,143 @@ static int libzstd_compress(const struct erofs_compress *c,
 	return csize;
 }
 
+/*
+ * libzstd_compress_destsize() below compresses its input about 15 times
+ * to fill a pcluster.  Its answer depends only on the compression level,
+ * the window, dstsize, the input bytes it read and, if its search ever
+ * reached the end of the input, the input size.  Identical inputs, such
+ * as duplicate files (only their tails are deduplicated as fragments),
+ * get their answers from this memo instead of searching again.
+ */
+#define LIBZSTD_MEMO_HASHBITS	12
+#define LIBZSTD_MEMO_MAXBYTES	(64U << 20)
+#define LIBZSTD_MEMO_KEYLEN	65536
+
+struct libzstd_memo {
+	struct list_head hash, fifo;
+	u64 key;		/* xxh64 of the first LIBZSTD_MEMO_KEYLEN bytes */
+	u8 sha256[32];		/* of the `probed` bytes the search read */
+	unsigned int probed, srcsize, dstsize, level, dict_size;
+	unsigned int insize, csize;	/* the answer */
+	u8 data[];
+};
+
+static EROFS_DEFINE_MUTEX(libzstd_memo_lock);
+static struct {
+	struct list_head hash[1 << LIBZSTD_MEMO_HASHBITS], fifo;
+	unsigned long bytes;
+	unsigned int users;
+} libzstd_memo;
+
+static u64 libzstd_memo_key(const void *src, unsigned int srcsize)
+{
+	return xxh64(src, min_t(unsigned int, srcsize, LIBZSTD_MEMO_KEYLEN), 0);
+}
+
+/* the memoized answer for this input, or -ENOENT */
+static int libzstd_memo_lookup(const struct erofs_compress *c, u64 key,
+			       const void *src, unsigned int *srcsize,
+			       void *dst, unsigned int dstsize)
+{
+	struct list_head *head = &libzstd_memo.hash[key &
+				((1 << LIBZSTD_MEMO_HASHBITS) - 1)];
+	struct libzstd_memo *e;
+	unsigned int hashed = 0;
+	u8 sha256[32];
+	int ret = -ENOENT;
+
+	erofs_mutex_lock(&libzstd_memo_lock);
+	list_for_each_entry(e, head, hash) {
+		if (e->key != key || e->dstsize != dstsize ||
+		    e->level != c->compression_level ||
+		    e->dict_size != c->dict_size)
+			continue;
+		/*
+		 * The search clamps to the input size: if it never got there,
+		 * any longer input than it read takes the same path.
+		 */
+		if (e->probed < e->srcsize ? *srcsize <= e->probed :
+					     *srcsize != e->srcsize)
+			continue;
+		if (hashed != e->probed) {
+			erofs_sha256(src, e->probed, sha256);
+			hashed = e->probed;
+		}
+		if (memcmp(sha256, e->sha256, sizeof(sha256)))
+			continue;
+		memcpy(dst, e->data, e->csize);
+		*srcsize = e->insize;
+		ret = e->csize;
+		break;
+	}
+	erofs_mutex_unlock(&libzstd_memo_lock);
+	return ret;
+}
+
+static void libzstd_memo_insert(const struct erofs_compress *c, u64 key,
+				const void *src, unsigned int probed,
+				unsigned int srcsize, unsigned int dstsize,
+				unsigned int insize, const void *dst,
+				unsigned int csize)
+{
+	struct libzstd_memo *e = malloc(sizeof(*e) + csize);
+
+	if (!e)
+		return;		/* only a memo */
+	*e = (struct libzstd_memo) {
+		.key = key,
+		.probed = probed,
+		.srcsize = srcsize,
+		.dstsize = dstsize,
+		.level = c->compression_level,
+		.dict_size = c->dict_size,
+		.insize = insize,
+		.csize = csize,
+	};
+	erofs_sha256(src, probed, e->sha256);
+	memcpy(e->data, dst, csize);
+
+	erofs_mutex_lock(&libzstd_memo_lock);
+	list_add(&e->hash, &libzstd_memo.hash[key &
+				((1 << LIBZSTD_MEMO_HASHBITS) - 1)]);
+	list_add_tail(&e->fifo, &libzstd_memo.fifo);
+	libzstd_memo.bytes += sizeof(*e) + csize;
+	while (libzstd_memo.bytes > LIBZSTD_MEMO_MAXBYTES) {
+		e = list_first_entry(&libzstd_memo.fifo,
+				     struct libzstd_memo, fifo);
+		list_del(&e->hash);
+		list_del(&e->fifo);
+		libzstd_memo.bytes -= sizeof(*e) + e->csize;
+		free(e);
+	}
+	erofs_mutex_unlock(&libzstd_memo_lock);
+}
+
+static void libzstd_memo_get(void)
+{
+	unsigned int i;
+
+	erofs_mutex_lock(&libzstd_memo_lock);
+	if (!libzstd_memo.users++) {
+		for (i = 0; i < ARRAY_SIZE(libzstd_memo.hash); ++i)
+			init_list_head(&libzstd_memo.hash[i]);
+		init_list_head(&libzstd_memo.fifo);
+		libzstd_memo.bytes = 0;
+	}
+	erofs_mutex_unlock(&libzstd_memo_lock);
+}
+
+static void libzstd_memo_put(void)
+{
+	struct libzstd_memo *e, *n;
+
+	erofs_mutex_lock(&libzstd_memo_lock);
+	if (!--libzstd_memo.users)
+		list_for_each_entry_safe(e, n, &libzstd_memo.fifo, fifo)
+			free(e);
+	erofs_mutex_unlock(&libzstd_memo_lock);
+}
+
 static int libzstd_compress_destsize(const struct erofs_compress *c,
 				     const void *src, unsigned int *srcsize,
 				     void *dst, unsigned int dstsize)
@@ -39,7 +180,13 @@ static int libzstd_compress_destsize(const struct erofs_compress *c,
 	size_t l = 0;		/* largest input that fits so far */
 	size_t l_csize = 0;
 	size_t r = *srcsize + 1; /* smallest input that doesn't fit so far */
-	size_t m;
+	size_t m, probed = 0;
+	u64 key = libzstd_memo_key(src, *srcsize);
+	int ret;
+
+	ret = libzstd_memo_lookup(c, key, src, srcsize, dst, dstsize);
+	if (ret != -ENOENT)
+		return ret;
 
 	if (dstsize + 32 > ctx->fitblk_bufsiz) {
 		u8 *buf = realloc(ctx->fitblk_buffer, dstsize + 32);
@@ -56,6 +203,7 @@ static int libzstd_compress_destsize(const struct erofs_compress *c,
 
 		m = max(m, l + 1);
 		m = min(m, r - 1);
+		probed = max(probed, m);
 
 		csize = ZSTD_compress2(ctx->cctx, ctx->fitblk_buffer,
 				       dstsize + 32, src, m);
@@ -86,6 +234,8 @@ doesnt_fit:
 			m = (l + r) / 2;
 		}
 	}
+	libzstd_memo_insert(c, key, src, probed, *srcsize, dstsize, l, dst,
+			    l_csize);
 	*srcsize = l;
 	return l_csize;
 }
@@ -100,6 +250,7 @@ static int compressor_libzstd_exit(struct erofs_compress *c)
 	free(ctx->fitblk_buffer);
 	ZSTD_freeCCtx(ctx->cctx);
 	free(ctx);
+	libzstd_memo_put();
 	return 0;
 }
 
@@ -151,6 +302,7 @@ static int compressor_libzstd_init(struct erofs_compress *c)
 		ctx = calloc(1, sizeof(*ctx));
 		if (!ctx)
 			return -ENOMEM;
+		libzstd_memo_get();
 	}
 	cctx = ZSTD_createCCtx();
 	if (!cctx) {
@@ -181,6 +333,7 @@ static int compressor_libzstd_init(struct erofs_compress *c)
 out_err:
 	ZSTD_freeCCtx(cctx);
 	free(ctx);
+	libzstd_memo_put();
 	return err;
 }
 
