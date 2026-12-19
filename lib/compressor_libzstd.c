@@ -172,9 +172,6 @@ static void libzstd_memo_put(void)
 	erofs_mutex_unlock(&libzstd_memo_lock);
 }
 
-/* How close to the pcluster an output may stop (libzstd_compress_destsize). */
-#define LIBZSTD_FIT_SLACK	512
-
 static int libzstd_compress_destsize(const struct erofs_compress *c,
 				     const void *src, unsigned int *srcsize,
 				     void *dst, unsigned int dstsize)
@@ -221,13 +218,7 @@ static int libzstd_compress_destsize(const struct erofs_compress *c,
 			memcpy(dst, ctx->fitblk_buffer, csize);
 			l = m;
 			l_csize = csize;
-			/*
-			 * Within LIBZSTD_FIT_SLACK bytes of the pcluster is
-			 * full enough: each probe is a whole compression, and
-			 * closing the last few bytes costs more probes than it
-			 * saves space.
-			 */
-			if (r <= l + 1 || csize + LIBZSTD_FIT_SLACK >= dstsize)
+			if (r <= l + 1 || csize + 1 >= dstsize)
 				break;
 			/*
 			 * Estimate needed input prefix size based on current
