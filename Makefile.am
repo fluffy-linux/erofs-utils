@@ -7,6 +7,3 @@ if ENABLE_FUSE
 SUBDIRS += fuse
 endif
 SUBDIRS += mount contrib
-
-TESTS = tests/umask.sh
-EXTRA_DIST = $(TESTS)

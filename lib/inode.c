@@ -2375,12 +2375,6 @@ struct erofs_inode *erofs_mkfs_build_special_from_fd(struct erofs_importer *im,
 	if (erofs_is_special_identifier(name)) {
 		st.st_uid = st.st_gid = 0;
 		st.st_nlink = 0;
-		/*
-		 * FD is a temporary file whose mode comes from the umask
-		 * (erofs_tmpfile()): fix it, or the same tree built under
-		 * another umask gives another image.
-		 */
-		st.st_mode = S_IFREG | 0644;
 	}
 
 	ret = erofs_fill_inode(im, inode, &st, name);
