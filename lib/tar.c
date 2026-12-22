@@ -936,10 +936,27 @@ out_eot:
 	tar->offset += st.st_size;
 	st.st_mode = 0;
 	switch(th->typeflag) {
-	case '0':
+	/*
+	 * For backwards-compatibility, a typeflag value of binary zero ('\0')
+	 * should be recognized as meaning a regular file when extracting files
+	 * from the archive.
+	 */
+	case '\0':	/* AREGTYPE */
+		/*
+		 * The pre-1988 tar file format did not include a mechanism to
+		 * archive directory type files. For this reason, the convention
+		 * of using a filename ending with '/' was adopted to specify a
+		 * directory on the archive.
+		 */
+	case '0':	/* REGTYPE */
 	case '7':
-	case '1':
+	case '1':	/* LNKTYPE */
 		st.st_mode = S_IFREG;
+		if (__erofs_unlikely(th->typeflag == '\0')) {
+			j = strlen(eh.path);
+			if (j && eh.path[j - 1] == '/')
+				st.st_mode = S_IFDIR;
+		}
 		if (tar->headeronly_mode || tar->ddtaridx_mode)
 			tar->offset -= st.st_size;
 		break;
