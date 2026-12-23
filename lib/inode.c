@@ -1185,7 +1185,8 @@ static int erofs_write_tail_end(struct erofs_importer *im,
 				params->dirdata_in_metazone;
 
 			ret = erofs_allocate_inode_bh_data(inode, 1,
-					in_metazone ? -1 : params->ddev_id_def);
+					in_metazone ? -1 :
+					(S_ISREG(inode->i_mode) ? params->ddev_id_def : 0));
 			if (ret)
 				return ret;
 			bh = inode->bh_data;
